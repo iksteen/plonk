@@ -1,0 +1,68 @@
+# plonk
+
+A fast, read-only git web frontend in the spirit of cgit. Built on
+[actix-web](https://actix.rs) and [gitoxide](https://github.com/GitoxideLabs/gitoxide).
+
+- Repository index, summary, refs, log (optionally limited to a path), tree, blob, raw, commit, patch, `.tar.gz` snapshots
+- Syntax highlighting (syntect with bat's syntax set), light and dark themes via `prefers-color-scheme`
+- Markdown rendering (GFM tables, task lists, footnotes, highlighted code blocks), including the
+  `README.md` / `README.txt` / `README` of each directory; relative links and images resolve into the repository
+- No JavaScript
+
+## Usage
+
+```sh
+cargo build --release
+./target/release/plonk /srv/git --listen 0.0.0.0:8080 --clone-url 'https://git.example.com/{name}'
+```
+
+Each path is scanned (to `--max-depth`) for bare repositories and work trees. Names are the relative
+path with a trailing `.git` removed, so `/srv/git/tools/foo.git` is served at `/tools/foo/`.
+The description comes from the repository's `description` file, and the owner from `gitweb.owner`.
+
+| Option | Default | |
+|---|---|---|
+| `--listen` | `127.0.0.1:8080` | address to bind |
+| `--max-depth` | `3` | directory depth to scan |
+| `--export-ok` | off | only list repositories containing `git-daemon-export-ok` |
+| `--clone-url` | none | clone URL template for the summary page (repeatable) |
+| `--rescan` | `60` | seconds between rescans for added/removed repositories (`0` = never) |
+| `--cache-mb` | `256` | memory budget for rendered fragments |
+| `--object-cache-mb` | `16` | git object cache per worker thread and repository |
+| `--pack-cache-mb` | `32` | delta-base cache per worker thread and repository |
+| `--workers` | CPU count | actix worker threads |
+
+## URLs
+
+```
+/                                   repository index
+/{repo}/                            summary
+/{repo}/refs/                       branches and tags
+/{repo}/log/{path}?h=&id=&ofs=      history, optionally limited to a path
+/{repo}/tree/{path}?h=&id=          directory listing or file view (?plain=1 shows markdown source)
+/{repo}/raw/{path}?h=&id=           raw file
+/{repo}/commit/?id=                 commit with diff
+/{repo}/patch/?id=                  commit as a patch
+/{repo}/snapshot/{name}.tar.gz?id=  archive
+```
+
+`h` selects a branch or any revision, and `id` a specific commit. Without either, `HEAD` is used.
+
+## Why it's fast
+
+- Repositories are opened once. Each worker thread keeps its own handle per repository, so object and
+  pack caches stay warm across requests.
+- Git objects are immutable, so everything derived from them is cached without invalidation: decoded
+  commits, highlighted files, rendered markdown, commit diffs, directory listings, and path lookups
+  for path-limited history.
+- Pages that depend only on a commit get an ETag, and unchanged pages answer `304` before any rendering.
+- Templates are compiled ([maud](https://maud.lambda.xyz)), the allocator is mimalloc, release builds use fat LTO.
+
+History walks have no commit-graph acceleration unless the repository has one. Run
+`git commit-graph write --reachable` in large repositories to speed up log pages.
+
+## Security
+
+Repository content is untrusted. Markdown HTML is sanitised with ammonia. Raw files are never served
+as HTML: images keep their type, text is `text/plain`, everything else is a download, and all of it
+goes out with a sandboxing CSP. Pages carry a strict Content-Security-Policy and no scripts.
