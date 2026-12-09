@@ -32,6 +32,26 @@ The description comes from the repository's `description` file, and the owner fr
 | `--pack-cache-mb` | `32` | delta-base cache per worker thread and repository |
 | `--workers` | CPU count | actix worker threads |
 
+## Docker
+
+```sh
+docker build -t plonk .
+docker run -d -p 8080:8080 -v /srv/git:/data:ro plonk
+```
+
+The image runs plonk as a non-root user (uid 65532) on `/data`, listening on
+port 8080. Mount either a directory of repositories or a single repository
+(bare or with a work tree) there; read-only is fine, but the files must be
+readable by that user. A repository mounted directly on `/data` is listed as
+`data`; mount it at `/data/<name>` to choose its name:
+
+```sh
+docker run -d -p 8080:8080 -v ~/src/plonk:/data/plonk:ro plonk
+```
+
+Extra options are passed through, e.g.
+`docker run ... plonk --clone-url 'https://example.com/{name}.git'`.
+
 ## URLs
 
 ```
