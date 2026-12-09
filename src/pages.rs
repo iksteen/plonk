@@ -52,6 +52,8 @@ pub struct Ctx<'a> {
     pub if_none_match: Option<String>,
     pub start: Instant,
     pub uri: &'a str,
+    /// `scheme://host` of this request, when the summary should offer a clone URL for it.
+    pub origin: Option<String>,
 }
 
 impl Ctx<'_> {
@@ -216,6 +218,11 @@ pub fn summary(cx: &Ctx) -> Result<Resp> {
                 @for u in &settings().clone_urls {
                     code { (u.replace("{name}", &cx.entry.name)) }
                 }
+            }
+        } @else if let Some(origin) = &cx.origin {
+            div.clone {
+                span.label { "clone" }
+                code { (origin) (base) ".git" }
             }
         }
         @if head.is_none() {

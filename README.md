@@ -7,6 +7,7 @@ A fast, read-only git web frontend in the spirit of cgit. Built on
 - Syntax highlighting (syntect with bat's syntax set), light and dark themes via `prefers-color-scheme`
 - Markdown rendering (GFM tables, task lists, footnotes, highlighted code blocks), including the
   `README.md` / `README.txt` / `README` of each directory; relative links and images resolve into the repository
+- Optional read-only cloning over smart HTTP (`--clone`)
 - No JavaScript
 
 ## Usage
@@ -26,11 +27,39 @@ The description comes from the repository's `description` file, and the owner fr
 | `--max-depth` | `3` | directory depth to scan |
 | `--export-ok` | off | only list repositories containing `git-daemon-export-ok` |
 | `--clone-url` | none | clone URL template for the summary page (repeatable) |
+| `--clone` | off | allow `git clone` / `fetch` over HTTP (needs `git` installed) |
+| `--clone-limit` | `4` | clone requests served at once; the rest get `503` |
+| `--git` | `git` | git executable used for cloning |
 | `--rescan` | `60` | seconds between rescans for added/removed repositories (`0` = never) |
 | `--cache-mb` | `256` | memory budget for rendered fragments |
 | `--object-cache-mb` | `16` | git object cache per worker thread and repository |
 | `--pack-cache-mb` | `32` | delta-base cache per worker thread and repository |
 | `--workers` | CPU count | actix worker threads |
+
+## Cloning
+
+With `--clone`, every listed repository can be cloned and fetched over HTTP:
+
+```sh
+git clone https://git.example.com/tools/foo.git
+```
+
+gitoxide has no server side for fetch negotiation, so plonk hands these
+requests to `git upload-pack --stateless-rpc`, as `git http-backend` does.
+Protocol v0, v1 and v2 work, as do shallow (`--depth`) and partial
+(`--filter=blob:none`) clones. Pushing is always refused, and so are dumb-HTTP
+clients.
+
+- Only branches, tags and `HEAD` are offered, matching what the web UI shows;
+  a work tree's remote-tracking branches, stash and notes stay private.
+- Each request runs one git process. `--clone-limit` caps how many run at once,
+  so a burst of clones cannot starve page rendering. A client that disconnects
+  has its git processes killed.
+- Without `--clone-url`, the summary page shows `<this server>/<repo>.git`.
+  Behind a reverse proxy, pass `X-Forwarded-Proto` and `X-Forwarded-Host` (or
+  `Forwarded`) so that URL is right.
+- Clones of big repositories are much cheaper with bitmaps:
+  `git repack -adb` (or `git gc` with `repack.writeBitmaps=true`).
 
 ## Docker
 
@@ -49,8 +78,8 @@ readable by that user. A repository mounted directly on `/data` is listed as
 docker run -d -p 8080:8080 -v ~/src/plonk:/data/plonk:ro plonk
 ```
 
-Extra options are passed through, e.g.
-`docker run ... plonk --clone-url 'https://example.com/{name}.git'`.
+Extra options are passed through, e.g. `docker run ... plonk --clone` to allow
+cloning (the image carries a minimal git for this).
 
 ## URLs
 
@@ -64,6 +93,7 @@ Extra options are passed through, e.g.
 /{repo}/commit/?id=                 commit with diff
 /{repo}/patch/?id=                  commit as a patch
 /{repo}/snapshot/{name}.tar.gz?id=  archive
+/{repo}.git                         clone URL (with --clone); /{repo}.git/... also works for any page
 ```
 
 `h` selects a branch or any revision, and `id` a specific commit. Without either, `HEAD` is used.
@@ -86,3 +116,9 @@ History walks have no commit-graph acceleration unless the repository has one. R
 Repository content is untrusted. Markdown HTML is sanitised with ammonia. Raw files are never served
 as HTML: images keep their type, text is `text/plain`, everything else is a download, and all of it
 goes out with a sandboxing CSP. Pages carry a strict Content-Security-Policy and no scripts.
+
+Cloning only ever runs `git upload-pack`, with a cleared environment (no user or global git config),
+and only for repositories plonk lists (so `--export-ok` applies). upload-pack is built to serve
+repositories owned by others, as `git daemon` does: their config cannot make it run commands
+(`uploadpack.packObjectsHook` is ignored there). plonk therefore passes `safe.directory=*`, since
+served repositories usually belong to another user than the server.
