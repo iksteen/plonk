@@ -10,7 +10,7 @@ use gix::bstr::ByteSlice;
 use maud::{Markup, PreEscaped, html};
 
 use crate::error::{AppError, Result};
-use crate::git::{self, ChangeKind, CommitMeta, DiffLine, RefInfo, RefKind, Resolved, TextDiff, TreeEntry};
+use crate::git::{self, ChangeKind, CommitMeta, DiffLine, LogFilter, RefInfo, RefKind, Resolved, TextDiff, TreeEntry};
 use crate::repos::{self, RepoEntry};
 use crate::util::{self, Query};
 use crate::views::{self, RepoHeader, Tab, age, breadcrumbs, raw, short};
@@ -21,6 +21,8 @@ const SUMMARY_COMMITS: usize = 10;
 const SUMMARY_REFS: usize = 10;
 const MAX_DIFF_LINES: usize = 20_000;
 const MAX_DIFF_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BLAME_BYTES: usize = 1024 * 1024;
+const ATOM_ITEMS: usize = 50;
 
 /// A response produced by a handler.
 pub enum Resp {
@@ -52,7 +54,7 @@ pub struct Ctx<'a> {
     pub if_none_match: Option<String>,
     pub start: Instant,
     pub uri: &'a str,
-    /// `scheme://host` of this request, when the summary should offer a clone URL for it.
+    /// `scheme://host` of this request: for Atom feeds, and for the summary's clone URL.
     pub origin: Option<String>,
 }
 
@@ -94,11 +96,8 @@ impl Ctx<'_> {
         }
     }
 
-    fn rev_label(&self) -> Option<String> {
-        if let Some(id) = self.q.get("id") {
-            return Some(id.chars().take(10).collect());
-        }
-        self.q.get("h").map(str::to_owned).or_else(|| git::head_branch(self.repo))
+    fn refs(&self) -> Result<Arc<git::RefsSnapshot>> {
+        git::refs_snapshot(self.repo, self.entry.uid)
     }
 
     fn enc_path(&self) -> String {
@@ -109,7 +108,26 @@ impl Ctx<'_> {
         let base = self.base();
         let qs = self.qs();
         let path = self.enc_path();
-        let label = self.rev_label();
+        let refs = self.refs().ok();
+        let branches: &[String] = refs.as_ref().map_or(&[], |r| &r.branches);
+        let branch = self.q.get("h").or_else(|| refs.as_ref().and_then(|r| r.head.as_deref()));
+        let label = match self.q.get("id") {
+            Some(id) => Some(id.chars().take(10).collect::<String>()),
+            None => branch.map(str::to_owned),
+        };
+        // Pages that ignore `h=` switch into the log instead.
+        let switch_action = match tab {
+            Tab::Summary | Tab::Refs => format!("{base}/log/"),
+            _ => self.uri.split('?').next().unwrap_or("").to_owned(),
+        };
+        let atom = matches!(tab, Tab::Summary | Tab::Log).then(|| {
+            let p = if tab == Tab::Log { path.as_str() } else { "" };
+            match self.q.get("h") {
+                Some(h) => format!("{base}/atom/{p}?h={}", util::enc_query(h)),
+                None => format!("{base}/atom/{p}"),
+            }
+        });
+        let search = if tab == Tab::Log { (self.q.get("qt").unwrap_or("grep"), self.q.get("q").unwrap_or("")) } else { ("grep", "") };
         views::page(
             &format!("{title} · {}", self.entry.name),
             Some(RepoHeader {
@@ -120,6 +138,12 @@ impl Ctx<'_> {
                 path: if matches!(tab, Tab::Log | Tab::Tree) { &path } else { "" },
                 rev_label: label.as_deref(),
                 active: tab,
+                branches,
+                branch,
+                switch_action: &switch_action,
+                h: self.q.get("h"),
+                search,
+                atom: atom.as_deref(),
             }),
             body,
             self.start,
@@ -127,8 +151,14 @@ impl Ctx<'_> {
     }
 
     /// ETag for content fully determined by the URL and `v` (usually a commit id).
-    fn etag(&self, v: &impl std::hash::Hash) -> String {
+    fn etag_plain(&self, v: &impl std::hash::Hash) -> String {
         format!("\"{:016x}\"", util::hash64(&(settings().nonce, self.uri, v)))
+    }
+
+    /// ETag for an HTML page: also covers the refs, which the branch switcher and
+    /// log decorations show.
+    fn etag(&self, v: &impl std::hash::Hash) -> Result<String> {
+        Ok(self.etag_plain(&(v, self.refs()?.fingerprint)))
     }
 
     fn fresh(&self, etag: &str) -> bool {
@@ -203,7 +233,7 @@ pub fn summary(cx: &Ctx) -> Result<Resp> {
 
     let (commits, readme) = match head {
         Some(head) => {
-            let (commits, _) = git::log(cx.repo, head, b"", 0, SUMMARY_COMMITS)?;
+            let (commits, _) = git::log(cx.repo, head, &[], b"", &LogFilter::All, 0, SUMMARY_COMMITS)?;
             let c = git::commit(cx.repo, head)?;
             let readme = readme_for_tree(cx, &base, c.tree, b"", "")?;
             (commits, readme)
@@ -336,25 +366,56 @@ fn log_table(cx: &Ctx, base: &str, commits: &[Arc<CommitMeta>], deco: &HashMap<O
 
 pub fn log(cx: &Ctx) -> Result<Resp> {
     let base = cx.base();
-    let start = cx.commit_id()?;
-    // Ref decorations are part of the page, so the refs fingerprint goes into the ETag.
-    let etag = cx.etag(&(start, git::refs_fingerprint(cx.repo)?));
+    let mut start = cx.commit_id()?;
+    let mut hidden = Vec::new();
+    let qt = cx.q.get("qt").unwrap_or("grep");
+    let search = cx.q.get("q").map(str::trim).filter(|q| !q.is_empty());
+    let filter = match (qt, search) {
+        (_, None) => LogFilter::All,
+        ("range", Some(q)) => {
+            // `A..B`: commits reachable from B (default: the shown revision) but not from A.
+            let (a, b) = q
+                .split_once("..")
+                .ok_or_else(|| AppError::bad_request("a range looks like A..B"))?;
+            if !b.is_empty() {
+                start = git::resolve_commit(cx.repo, b)?;
+            }
+            if !a.is_empty() {
+                hidden.push(git::resolve_commit(cx.repo, a)?);
+            }
+            LogFilter::All
+        }
+        ("author", Some(q)) => LogFilter::Author(q.to_lowercase()),
+        ("committer", Some(q)) => LogFilter::Committer(q.to_lowercase()),
+        (_, Some(q)) => LogFilter::Message(q.to_lowercase()),
+    };
+    let etag = cx.etag(&(start, &hidden))?;
     if cx.fresh(&etag) {
         return Ok(Resp::NotModified(etag));
     }
     let ofs: usize = cx.q.get("ofs").and_then(|o| o.parse().ok()).unwrap_or(0);
-    let (commits, more) = git::log(cx.repo, start, &cx.path, ofs, LOG_PAGE)?;
+    let (commits, more) = git::log(cx.repo, start, &hidden, &cx.path, &filter, ofs, LOG_PAGE)?;
     let (branches, tags) = git::refs(cx.repo)?;
     let deco = decorations(&branches, &tags);
 
     let page_link = |ofs: usize| {
-        let mut qs = cx.qs();
-        qs.push(if qs.is_empty() { '?' } else { '&' });
-        let _ = write!(qs, "ofs={ofs}");
-        format!("{base}/log/{}{qs}", cx.enc_path())
+        let ofs = ofs.to_string();
+        format!("{base}/log/{}{}", cx.enc_path(), cx.q.with(&[("ofs", (ofs != "0").then_some(ofs.as_str()))]))
+    };
+    let what = match qt {
+        "range" => "in range",
+        "author" => "by author",
+        "committer" => "by committer",
+        _ => "with message",
     };
     let body = html! {
         @if !cx.path.is_empty() { (breadcrumbs(&base, &cx.path, &cx.qs())) }
+        @if let Some(q) = search {
+            p.search-info {
+                "Commits " (what) " matching " strong { (q) } " · "
+                a href={ (base) "/log/" (cx.enc_path()) (cx.qs()) } { "clear" }
+            }
+        }
         @if commits.is_empty() {
             p.empty { "No commits." }
         } @else {
@@ -375,7 +436,7 @@ pub fn log(cx: &Ctx) -> Result<Resp> {
 pub fn tree(cx: &Ctx) -> Result<Resp> {
     let base = cx.base();
     let cid = cx.commit_id()?;
-    let etag = cx.etag(&cid);
+    let etag = cx.etag(&cid)?;
     if cx.fresh(&etag) {
         return Ok(Resp::NotModified(etag));
     }
@@ -437,6 +498,7 @@ pub fn tree(cx: &Ctx) -> Result<Resp> {
                             @else { a href={ (base) "/tree/" (enc) (qs) (sep) "plain=1" } { "source" } }
                         }
                         a href={ (base) "/log/" (enc) (qs) } { "log" }
+                        @if !util::is_binary(&data) && !mode.is_link() { a href={ (base) "/blame/" (enc) (qs) } { "blame" } }
                         a href={ (base) "/raw/" (enc) (qs) } { "raw" }
                     }
                 }
@@ -489,6 +551,7 @@ fn tree_listing(cx: &Ctx, base: &str, tid: ObjectId, qs: &str) -> Result<Markup>
                         }
                         td.r.links {
                             a href={ (base) "/log/" (full) (qs) } { "log" }
+                            @if e.mode.is_blob() && !e.mode.is_link() { a href={ (base) "/blame/" (full) (qs) } { "blame" } }
                             @if e.mode.is_blob() { a href={ (base) "/raw/" (full) (qs) } { "raw" } }
                         }
                     }
@@ -592,7 +655,7 @@ fn find_readme(entries: &[TreeEntry]) -> Option<&TreeEntry> {
 
 pub fn raw_blob(cx: &Ctx) -> Result<Resp> {
     let cid = cx.commit_id()?;
-    let etag = cx.etag(&cid);
+    let etag = cx.etag_plain(&cid);
     if cx.fresh(&etag) {
         return Ok(Resp::NotModified(etag));
     }
@@ -617,10 +680,59 @@ pub fn raw_blob(cx: &Ctx) -> Result<Resp> {
 // ---------------------------------------------------------------------------
 // Commit
 
+/// Diff display options, from `context=`, `ignorews=1` and `ss=1`.
+#[derive(Clone, Copy)]
+struct DiffOpts {
+    context: u32,
+    ignore_ws: bool,
+    side_by_side: bool,
+}
+
+impl DiffOpts {
+    fn from(q: &Query) -> Self {
+        DiffOpts {
+            context: q.get("context").and_then(|c| c.parse().ok()).unwrap_or(3).min(1000),
+            ignore_ws: q.get("ignorews").is_some_and(|v| v != "0"),
+            side_by_side: q.get("ss").is_some_and(|v| v != "0"),
+        }
+    }
+
+    fn key(&self) -> String {
+        format!("{}\0{}\0{}", self.context, self.ignore_ws, self.side_by_side)
+    }
+}
+
+/// Links that switch diff options, keeping everything else in the URL.
+fn diff_options(cx: &Ctx, page_path: &str, opts: DiffOpts, raw: Option<String>) -> Markup {
+    let link = |changes: &[(&str, Option<&str>)]| format!("{page_path}{}", cx.q.with(changes));
+    html! {
+        div.diff-options {
+            span {
+                "context: "
+                @for n in [1u32, 3, 10, 25] {
+                    @let v = n.to_string();
+                    @if opts.context == n { strong { (n) } } @else {
+                        a href=(link(&[("context", (n != 3).then_some(v.as_str()))])) { (n) }
+                    }
+                }
+            }
+            span {
+                @if opts.ignore_ws { a href=(link(&[("ignorews", None)])) { "show whitespace changes" } }
+                @else { a href=(link(&[("ignorews", Some("1"))])) { "ignore whitespace" } }
+            }
+            span {
+                @if opts.side_by_side { a href=(link(&[("ss", None)])) { "unified" } " · " strong { "side-by-side" } }
+                @else { strong { "unified" } " · " a href=(link(&[("ss", Some("1"))])) { "side-by-side" } }
+            }
+            @if let Some(r) = raw { span { a href=(r) { "raw diff" } } }
+        }
+    }
+}
+
 pub fn commit(cx: &Ctx) -> Result<Resp> {
     let base = cx.base();
     let cid = cx.commit_id()?;
-    let etag = cx.etag(&cid);
+    let etag = cx.etag(&cid)?;
     if cx.fresh(&etag) {
         return Ok(Resp::NotModified(etag));
     }
@@ -630,8 +742,10 @@ pub fn commit(cx: &Ctx) -> Result<Resp> {
         Some(p) => Some(git::commit(cx.repo, p)?.tree),
         None => None,
     };
-    let key = format!("diff\0{}\0{cid}", cx.entry.name);
-    let diff_html = cache::get_or(key, || render_diff(cx, &base, &c, parent_tree))?;
+    let opts = DiffOpts::from(cx.q);
+    let key = format!("diff\0{}\0{parent_tree:?}\0{}\0{cid}\0\0{}", cx.entry.name, c.tree, opts.key());
+    let diff_html = cache::get_or(key, || render_diff(cx, &base, parent_tree, c.tree, cid, b"", opts))?;
+    let page_path = format!("{base}/commit/");
 
     let body = html! {
         table.commit-info {
@@ -643,16 +757,85 @@ pub fn commit(cx: &Ctx) -> Result<Resp> {
             } }
             tr { th { "tree" } td colspan="2" { a href={ (base) "/tree/" (cx.id_qs(&c.id)) } { code { (c.tree) } } } }
             @for p in &c.parents {
-                tr { th { "parent" } td colspan="2" { a href={ (base) "/commit/" (cx.id_qs(p)) } { code { (p) } } } }
+                tr { th { "parent" } td colspan="2" {
+                    a href={ (base) "/commit/" (cx.id_qs(p)) } { code { (p) } }
+                    " (" a href={ (base) "/diff/?id=" (c.id) "&id2=" (p) } { "diff" } ")"
+                } }
             }
         }
         div.commit-msg {
             h2 { (c.summary()) }
             @if !c.body().is_empty() { pre { (c.body()) } }
         }
+        (diff_options(cx, &page_path, opts, None))
         (raw(&diff_html))
     };
     Ok(Resp::Html { body: cx.page(c.summary(), Tab::Commit, body), etag: Some(etag) })
+}
+
+/// The two commits a diff page compares: `id` (default: the shown revision) against
+/// `id2` (default: its first parent, or nothing for a root commit).
+fn diff_endpoints(cx: &Ctx) -> Result<(Arc<CommitMeta>, Option<Arc<CommitMeta>>)> {
+    let new = git::commit(cx.repo, cx.commit_id()?)?;
+    let old = match cx.q.get("id2") {
+        Some(spec) => Some(git::commit(cx.repo, git::resolve_commit(cx.repo, spec)?)?),
+        None => match new.parents.first() {
+            Some(p) => Some(git::commit(cx.repo, *p)?),
+            None => None,
+        },
+    };
+    Ok((new, old))
+}
+
+pub fn diff(cx: &Ctx) -> Result<Resp> {
+    let base = cx.base();
+    let (new, old) = diff_endpoints(cx)?;
+    let etag = cx.etag(&(new.id, old.as_ref().map(|o| o.id)))?;
+    if cx.fresh(&etag) {
+        return Ok(Resp::NotModified(etag));
+    }
+    let opts = DiffOpts::from(cx.q);
+    let old_tree = old.as_ref().map(|o| o.tree);
+    let path = cx.enc_path();
+    let key = format!("diff\0{}\0{old_tree:?}\0{}\0{}\0{path}\0{}", cx.entry.name, new.tree, new.id, opts.key());
+    let diff_html = cache::get_or(key, || render_diff(cx, &base, old_tree, new.tree, new.id, &cx.path, opts))?;
+    let page_path = format!("{base}/diff/{path}");
+    let raw_link = format!("{base}/rawdiff/{path}{}", cx.q.with(&[("context", None), ("ss", None)]));
+    let commit_link = |c: &CommitMeta| html! {
+        a.id href={ (base) "/commit/" (cx.id_qs(&c.id)) } title=(c.summary()) { (c.id.to_hex_with_len(10)) }
+    };
+    let body = html! {
+        @if !cx.path.is_empty() { (breadcrumbs(&base, &cx.path, &cx.qs())) }
+        form.diff-range method="get" action=(page_path) {
+            label { "from " input name="id2" value=(old.as_ref().map(|o| o.id.to_string()).unwrap_or_default()) placeholder="parent of new" size="16"; }
+            label { "to " input name="id" value=(new.id.to_string()) size="16"; }
+            @for k in ["context", "ignorews", "ss"] {
+                @if let Some(v) = cx.q.get(k) { input type="hidden" name=(k) value=(v); }
+            }
+            button type="submit" { "diff" }
+        }
+        p.diff-between {
+            @if let Some(o) = &old { (commit_link(o)) " → " } @else { "root commit " }
+            (commit_link(&new)) " " span.msg { (new.summary()) }
+        }
+        (diff_options(cx, &page_path, opts, Some(raw_link)))
+        (raw(&diff_html))
+    };
+    Ok(Resp::Html { body: cx.page("diff", Tab::Diff, body), etag: Some(etag) })
+}
+
+/// `git diff`-style text for a diff page.
+pub fn rawdiff(cx: &Ctx) -> Result<Resp> {
+    let (new, old) = diff_endpoints(cx)?;
+    let etag = cx.etag_plain(&(new.id, old.as_ref().map(|o| o.id)));
+    if cx.fresh(&etag) {
+        return Ok(Resp::NotModified(etag));
+    }
+    let opts = DiffOpts::from(cx.q);
+    let files = compute_diffs(cx.repo, old.as_ref().map(|o| o.tree), new.tree, &cx.path, opts.ignore_ws)?;
+    let mut out = String::new();
+    write_git_diff(&mut out, &files, opts.context);
+    Ok(Resp::Bytes { body: out.into_bytes(), ctype: "text/plain; charset=utf-8".into(), etag: Some(etag), filename: None, compress: true })
 }
 
 struct FileDiff {
@@ -661,8 +844,19 @@ struct FileDiff {
     note: Option<&'static str>,
 }
 
-fn compute_diffs(repo: &gix::Repository, c: &CommitMeta, parent_tree: Option<ObjectId>) -> Result<Vec<FileDiff>> {
-    let changes = git::tree_changes(repo, parent_tree, c.tree)?;
+/// File diffs between two trees, limited to `prefix` (a path or directory) when not empty.
+fn compute_diffs(
+    repo: &gix::Repository,
+    old_tree: Option<ObjectId>,
+    new_tree: ObjectId,
+    prefix: &[u8],
+    ignore_ws: bool,
+) -> Result<Vec<FileDiff>> {
+    let mut changes = git::tree_changes(repo, old_tree, new_tree)?;
+    if !prefix.is_empty() {
+        let under = |p: &[u8]| p == prefix || (p.starts_with(prefix) && p.get(prefix.len()) == Some(&b'/'));
+        changes.retain(|c| under(&c.old_path) || under(&c.new_path));
+    }
     let mut out = Vec::with_capacity(changes.len());
     let mut budget = MAX_DIFF_LINES;
     for change in changes {
@@ -685,10 +879,10 @@ fn compute_diffs(repo: &gix::Repository, c: &CommitMeta, parent_tree: Option<Obj
             out.push(FileDiff { change, text: None, note: Some("file too large to diff") });
         } else if budget == 0 {
             // Still compute counts for the stat, but don't render lines.
-            let d = TextDiff::compute(old, new);
+            let d = TextDiff::compute_with(old, new, ignore_ws);
             out.push(FileDiff { change, text: Some(d), note: Some("diff too large, not shown") });
         } else {
-            let d = TextDiff::compute(old, new);
+            let d = TextDiff::compute_with(old, new, ignore_ws);
             budget = budget.saturating_sub((d.adds + d.dels) as usize);
             out.push(FileDiff { change, text: Some(d), note: None });
         }
@@ -696,16 +890,28 @@ fn compute_diffs(repo: &gix::Repository, c: &CommitMeta, parent_tree: Option<Obj
     Ok(out)
 }
 
-fn render_diff(cx: &Ctx, base: &str, c: &CommitMeta, parent_tree: Option<ObjectId>) -> Result<String> {
-    let files = compute_diffs(cx.repo, c, parent_tree)?;
+fn render_diff(
+    cx: &Ctx,
+    base: &str,
+    old_tree: Option<ObjectId>,
+    new_tree: ObjectId,
+    new_commit: ObjectId,
+    prefix: &[u8],
+    opts: DiffOpts,
+) -> Result<String> {
+    let files = compute_diffs(cx.repo, old_tree, new_tree, prefix, opts.ignore_ws)?;
     let (adds, dels): (u32, u32) = files
         .iter()
         .filter_map(|f| f.text.as_ref())
         .fold((0, 0), |(a, d), t| (a + t.adds, d + t.dels));
     let max_changes = files.iter().filter_map(|f| f.text.as_ref()).map(|t| t.adds + t.dels).max().unwrap_or(1).max(1);
-    let qs = format!("?id={}", c.id);
+    let qs = format!("?id={new_commit}");
 
     let mut out = String::with_capacity(16 * 1024);
+    if files.is_empty() {
+        out.push_str("<p class=\"empty\">No changes.</p>");
+        return Ok(out);
+    }
     let stat = html! {
         table.diffstat {
             @for (i, f) in files.iter().enumerate() {
@@ -761,9 +967,13 @@ fn render_diff(cx: &Ctx, base: &str, c: &CommitMeta, parent_tree: Option<ObjectI
             }
         out.push_str("</div>");
         match (&f.text, f.note) {
+            (Some(t), None) if t.adds + t.dels == 0 => {
+                out.push_str("<p class=\"diff-note\">only whitespace changes</p>");
+            }
+            (Some(t), None) if opts.side_by_side => side_by_side(&mut out, t, opts.context),
             (Some(t), None) => {
                 out.push_str("<pre class=\"diff\">");
-                t.unified(3, |l| match l {
+                t.unified(opts.context, |l| match l {
                     DiffLine::Hunk { old_start, old_len, new_start, new_len } => {
                         let _ = writeln!(out, "<span class=\"hunk\">{}</span>", git::hunk_header(old_start, old_len, new_start, new_len));
                     }
@@ -785,6 +995,68 @@ fn render_diff(cx: &Ctx, base: &str, c: &CommitMeta, parent_tree: Option<ObjectI
         out.push_str("</div>");
     }
     Ok(out)
+}
+
+/// Side-by-side rendering: removed lines on the left, added lines on the right, paired
+/// up within each run of changes.
+fn side_by_side(out: &mut String, t: &TextDiff, context: u32) {
+    fn cell(out: &mut String, class: &str, line: Option<(u32, &[u8])>) {
+        match line {
+            Some((n, s)) => {
+                let _ = write!(out, "<td class=\"ln\">{n}</td><td class=\"{class}\">");
+                let text = s.to_str_lossy();
+                util::escape_into(out, text.strip_suffix('\n').unwrap_or(&text));
+                out.push_str("</td>");
+            }
+            None => out.push_str("<td class=\"ln\"></td><td class=\"none\"></td>"),
+        }
+    }
+    fn flush(out: &mut String, dels: &mut Vec<(u32, &[u8])>, adds: &mut Vec<(u32, &[u8])>) {
+        for i in 0..dels.len().max(adds.len()) {
+            out.push_str("<tr>");
+            cell(out, "del", dels.get(i).copied());
+            cell(out, "add", adds.get(i).copied());
+            out.push_str("</tr>");
+        }
+        dels.clear();
+        adds.clear();
+    }
+
+    let mut lines = Vec::new();
+    t.unified(context, |l| lines.push(l));
+    out.push_str("<table class=\"ssdiff\">");
+    let (mut old_no, mut new_no) = (0u32, 0u32);
+    let (mut dels, mut adds) = (Vec::new(), Vec::new());
+    for l in lines {
+        match l {
+            DiffLine::Hunk { old_start, old_len, new_start, new_len } => {
+                flush(out, &mut dels, &mut adds);
+                // An empty side's start is the line before the hunk; numbering starts after it.
+                old_no = if old_len == 0 { old_start + 1 } else { old_start };
+                new_no = if new_len == 0 { new_start + 1 } else { new_start };
+                let _ = write!(out, "<tr class=\"hunk\"><td colspan=\"4\">{}</td></tr>", git::hunk_header(old_start, old_len, new_start, new_len));
+            }
+            DiffLine::Context(s) => {
+                flush(out, &mut dels, &mut adds);
+                out.push_str("<tr>");
+                cell(out, "ctx", Some((old_no, s)));
+                cell(out, "ctx", Some((new_no, s)));
+                out.push_str("</tr>");
+                old_no += 1;
+                new_no += 1;
+            }
+            DiffLine::Del(s) => {
+                dels.push((old_no, s));
+                old_no += 1;
+            }
+            DiffLine::Add(s) => {
+                adds.push((new_no, s));
+                new_no += 1;
+            }
+        }
+    }
+    flush(out, &mut dels, &mut adds);
+    out.push_str("</table>");
 }
 
 fn diff_line(out: &mut String, class: &str, sign: char, line: &[u8]) {
@@ -813,12 +1085,55 @@ fn status_class(k: ChangeKind) -> &'static str {
     }
 }
 
+/// `diff --git` sections for each file, as `git diff` / `git format-patch` print them.
+fn write_git_diff(out: &mut String, files: &[FileDiff], context: u32) {
+    for f in files {
+        let ch = &f.change;
+        let _ = writeln!(out, "diff --git a/{} b/{}", ch.old_path, ch.new_path);
+        match ch.kind {
+            ChangeKind::Added => { let _ = writeln!(out, "new file mode {:o}", ch.new_mode.map(|m| m.value()).unwrap_or(0o100644)); }
+            ChangeKind::Deleted => { let _ = writeln!(out, "deleted file mode {:o}", ch.old_mode.map(|m| m.value()).unwrap_or(0o100644)); }
+            ChangeKind::Renamed => { let _ = writeln!(out, "rename from {}\nrename to {}", ch.old_path, ch.new_path); }
+            ChangeKind::Modified => {}
+        }
+        let Some(t) = &f.text else {
+            if f.note.is_some() {
+                out.push_str("Binary files differ\n");
+            }
+            continue;
+        };
+        if t.adds + t.dels == 0 {
+            continue;
+        }
+        let a = if ch.kind == ChangeKind::Added { "/dev/null".to_owned() } else { format!("a/{}", ch.old_path) };
+        let b = if ch.kind == ChangeKind::Deleted { "/dev/null".to_owned() } else { format!("b/{}", ch.new_path) };
+        let _ = writeln!(out, "--- {a}\n+++ {b}");
+        t.unified(context, |l| {
+            let (sign, s) = match l {
+                DiffLine::Hunk { old_start, old_len, new_start, new_len } => {
+                    out.push_str(&git::hunk_header(old_start, old_len, new_start, new_len));
+                    out.push('\n');
+                    return;
+                }
+                DiffLine::Context(s) => (' ', s),
+                DiffLine::Add(s) => ('+', s),
+                DiffLine::Del(s) => ('-', s),
+            };
+            out.push(sign);
+            out.push_str(&s.to_str_lossy());
+            if !s.ends_with(b"\n") {
+                out.push_str("\n\\ No newline at end of file\n");
+            }
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Patch
 
 pub fn patch(cx: &Ctx) -> Result<Resp> {
     let cid = cx.commit_id()?;
-    let etag = cx.etag(&cid);
+    let etag = cx.etag_plain(&cid);
     if cx.fresh(&etag) {
         return Ok(Resp::NotModified(etag));
     }
@@ -827,7 +1142,7 @@ pub fn patch(cx: &Ctx) -> Result<Resp> {
         Some(p) => Some(git::commit(cx.repo, *p)?.tree),
         None => None,
     };
-    let files = compute_diffs(cx.repo, &c, parent_tree)?;
+    let files = compute_diffs(cx.repo, parent_tree, c.tree, b"", false)?;
     let mut out = String::new();
     let _ = writeln!(out, "From {} Mon Sep 17 00:00:00 2001", c.id);
     let _ = writeln!(out, "From: {} <{}>", c.author.name, c.author.email);
@@ -854,47 +1169,178 @@ pub fn patch(cx: &Ctx) -> Result<Resp> {
         if adds == 1 { "" } else { "s" },
         if dels == 1 { "" } else { "s" },
     );
-    for f in &files {
-        let ch = &f.change;
-        let _ = writeln!(out, "diff --git a/{} b/{}", ch.old_path, ch.new_path);
-        match ch.kind {
-            ChangeKind::Added => { let _ = writeln!(out, "new file mode {:o}", ch.new_mode.map(|m| m.value()).unwrap_or(0o100644)); }
-            ChangeKind::Deleted => { let _ = writeln!(out, "deleted file mode {:o}", ch.old_mode.map(|m| m.value()).unwrap_or(0o100644)); }
-            ChangeKind::Renamed => { let _ = writeln!(out, "rename from {}\nrename to {}", ch.old_path, ch.new_path); }
-            ChangeKind::Modified => {}
-        }
-        let Some(t) = &f.text else {
-            if f.note.is_some() {
-                out.push_str("Binary files differ\n");
-            }
-            continue;
-        };
-        if t.adds + t.dels == 0 {
-            continue;
-        }
-        let a = if ch.kind == ChangeKind::Added { "/dev/null".to_owned() } else { format!("a/{}", ch.old_path) };
-        let b = if ch.kind == ChangeKind::Deleted { "/dev/null".to_owned() } else { format!("b/{}", ch.new_path) };
-        let _ = writeln!(out, "--- {a}\n+++ {b}");
-        t.unified(3, |l| {
-            let (sign, s) = match l {
-                DiffLine::Hunk { old_start, old_len, new_start, new_len } => {
-                    out.push_str(&git::hunk_header(old_start, old_len, new_start, new_len));
-                    out.push('\n');
-                    return;
-                }
-                DiffLine::Context(s) => (' ', s),
-                DiffLine::Add(s) => ('+', s),
-                DiffLine::Del(s) => ('-', s),
-            };
-            out.push(sign);
-            out.push_str(&s.to_str_lossy());
-            if !s.ends_with(b"\n") {
-                out.push_str("\n\\ No newline at end of file\n");
-            }
-        });
-    }
+    write_git_diff(&mut out, &files, 3);
     out.push_str("-- \nplonk\n");
     Ok(Resp::Bytes { body: out.into_bytes(), ctype: "text/plain; charset=utf-8".into(), etag: Some(etag), filename: None, compress: true })
+}
+
+// ---------------------------------------------------------------------------
+// Blame (runs on a blocking thread, see main.rs)
+
+/// Blames running right now; capped so slow ones cannot use up the blocking pool.
+static BLAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn blame(cx: &Ctx) -> Result<Resp> {
+    let base = cx.base();
+    let cid = cx.commit_id()?;
+    let etag = cx.etag(&cid)?;
+    if cx.fresh(&etag) {
+        return Ok(Resp::NotModified(etag));
+    }
+    let commit = git::commit(cx.repo, cid)?;
+    let Resolved::Blob { id, mode } = git::resolve_path(cx.repo, &commit, &cx.path)? else {
+        return Err(AppError::not_found("not a file"));
+    };
+    let qs = cx.qs();
+    let enc = cx.enc_path();
+    let size = git::blob_size(cx.repo, id).unwrap_or(0) as usize;
+    let content = if mode.is_link() {
+        html! { p.empty { "Symbolic links have no blame." } }
+    } else if size > MAX_BLAME_BYTES {
+        html! { p.empty { "File too large to blame (" (util::size(size as u64)) ")." } }
+    } else {
+        let key = format!("blame\0{}\0{cid}\0{enc}", cx.entry.name);
+        let html = cache::get_or(key, || {
+            let limit = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            if BLAMES.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= limit {
+                BLAMES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                return Err(AppError::unavailable("too many blames in progress, try again shortly"));
+            }
+            let r = render_blame(cx, &base, cid);
+            BLAMES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            r
+        })?;
+        html! { (raw(&html)) }
+    };
+    let body = html! {
+        (breadcrumbs(&base, &cx.path, &qs))
+        (commit_strip(cx, &base, &commit))
+        div.blob-head {
+            span { (util::size(size as u64)) }
+            span.links {
+                a href={ (base) "/tree/" (enc) (qs) } { "view" }
+                a href={ (base) "/log/" (enc) (qs) } { "log" }
+                a href={ (base) "/raw/" (enc) (qs) } { "raw" }
+            }
+        }
+        (content)
+    };
+    let title = format!("blame: {}", cx.path.to_str_lossy());
+    Ok(Resp::Html { body: cx.page(&title, Tab::Tree, body), etag: Some(etag) })
+}
+
+fn render_blame(cx: &Ctx, base: &str, cid: ObjectId) -> Result<String> {
+    let (entries, data) = git::blame(cx.repo, cid, &cx.path)?;
+    if util::is_binary(&data) {
+        return Ok("<p class=\"empty\">Binary file, no blame.</p>".into());
+    }
+    let lines = util::line_count(&data);
+
+    // One annotation per hunk, on its first line; continuation lines stay empty so the
+    // three columns line up like the gutter and code of the file view.
+    let mut ann = String::with_capacity(lines * 16);
+    let mut line = 0u32;
+    for (n, e) in entries.iter().enumerate() {
+        while line < e.start_in_blamed_file {
+            ann.push('\n');
+            line += 1;
+        }
+        let c = git::commit(cx.repo, e.commit_id)?;
+        let date = util::fmt_time(c.author.time, c.author.offset);
+        let author: String = c.author.name.chars().take(18).collect();
+        let _ = write!(
+            ann,
+            "<span class=\"bh{}\"><a href=\"{base}/commit/?id={}\" title=\"",
+            n % 2,
+            c.id
+        );
+        util::escape_into(&mut ann, c.summary());
+        let _ = write!(ann, "\">{}</a> {} ", c.id.to_hex_with_len(8), &date[..10]);
+        util::escape_into(&mut ann, &format!("{author:<18}"));
+        ann.push_str("</span>\n");
+        for _ in 1..e.len.get() {
+            ann.push('\n');
+        }
+        line = e.start_in_blamed_file + e.len.get();
+    }
+    while (line as usize) < lines {
+        ann.push('\n');
+        line += 1;
+    }
+
+    let (_, name) = util::split_path(&cx.path);
+    let text = String::from_utf8_lossy(&data);
+    let syntax = highlight::syntax_for(&name.to_str_lossy(), text.lines().next().unwrap_or(""));
+    let code = highlight::highlight(&text, syntax);
+    Ok(format!(
+        "<div class=\"blob blame\"><table class=\"code\"><tr><td class=\"ann\"><pre>{ann}</pre></td><td class=\"ln\"><pre>{}</pre></td><td class=\"src\"><pre class=\"hl\"><code>{code}</code></pre></td></tr></table></div>",
+        util::gutter(lines)
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Atom
+
+pub fn atom(cx: &Ctx) -> Result<Resp> {
+    let base = cx.base();
+    let start = cx.commit_id()?;
+    let origin = cx.origin.as_deref().unwrap_or("");
+    let etag = cx.etag_plain(&(start, origin));
+    if cx.fresh(&etag) {
+        return Ok(Resp::NotModified(etag));
+    }
+    let (commits, _) = git::log(cx.repo, start, &[], &cx.path, &LogFilter::All, 0, ATOM_ITEMS)?;
+    let path = cx.enc_path();
+    let qs = cx.qs();
+    let mut x = String::with_capacity(4096 + commits.len() * 1024);
+    let text = |x: &mut String, s: &str| util::xml_escape_into(x, s);
+
+    x.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">\n<title>");
+    let mut title = cx.entry.name.clone();
+    if !cx.path.is_empty() {
+        title = format!("{title}: {}", cx.path.to_str_lossy());
+    }
+    if let Some(h) = cx.q.get("h") {
+        title = format!("{title} ({h})");
+    }
+    text(&mut x, &title);
+    x.push_str("</title>\n");
+    if !cx.entry.description.is_empty() {
+        x.push_str("<subtitle>");
+        text(&mut x, &cx.entry.description);
+        x.push_str("</subtitle>\n");
+    }
+    let self_url = format!("{origin}{base}/atom/{path}{qs}");
+    x.push_str("<id>");
+    text(&mut x, &self_url);
+    x.push_str("</id>\n<link rel=\"self\" href=\"");
+    text(&mut x, &self_url);
+    x.push_str("\"/>\n<link rel=\"alternate\" type=\"text/html\" href=\"");
+    text(&mut x, &format!("{origin}{base}/log/{path}{qs}"));
+    let _ = writeln!(x, "\"/>\n<updated>{}</updated>", util::fmt_rfc3339(commits.first().map(|c| c.committer.time).unwrap_or(0)));
+    for c in &commits {
+        let url = format!("{origin}{base}/commit/?id={}", c.id);
+        x.push_str("<entry>\n<title>");
+        text(&mut x, c.summary());
+        x.push_str("</title>\n<id>");
+        text(&mut x, &url);
+        x.push_str("</id>\n<link rel=\"alternate\" type=\"text/html\" href=\"");
+        text(&mut x, &url);
+        let _ = write!(
+            x,
+            "\"/>\n<updated>{}</updated>\n<published>{}</published>\n<author><name>",
+            util::fmt_rfc3339(c.committer.time),
+            util::fmt_rfc3339(c.author.time)
+        );
+        text(&mut x, &c.author.name);
+        x.push_str("</name><email>");
+        text(&mut x, &c.author.email);
+        x.push_str("</email></author>\n<content type=\"text\">");
+        text(&mut x, &c.message);
+        x.push_str("</content>\n</entry>\n");
+    }
+    x.push_str("</feed>\n");
+    Ok(Resp::Bytes { body: x.into_bytes(), ctype: "application/atom+xml; charset=utf-8".into(), etag: Some(etag), filename: None, compress: true })
 }
 
 // ---------------------------------------------------------------------------

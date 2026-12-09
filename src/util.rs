@@ -65,6 +65,28 @@ impl Query {
         Query { pairs }
     }
 
+    /// This query with `changes` applied (`None` removes a key), as `?a=b&...` or an empty string.
+    pub fn with(&self, changes: &[(&str, Option<&str>)]) -> String {
+        let mut out = String::new();
+        let mut push = |k: &str, v: &str| {
+            out.push(if out.is_empty() { '?' } else { '&' });
+            out.push_str(&enc_query(k));
+            out.push('=');
+            out.push_str(&enc_query(v));
+        };
+        for (k, v) in &self.pairs {
+            if !changes.iter().any(|(ck, _)| ck == k) && !v.is_empty() {
+                push(k, v);
+            }
+        }
+        for (k, v) in changes {
+            if let Some(v) = v {
+                push(k, v);
+            }
+        }
+        out
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.pairs
             .iter()
@@ -114,6 +136,29 @@ pub fn fmt_rfc2822(secs: i64, offset: i32) -> String {
         off / 3600,
         (off / 60) % 60
     )
+}
+
+/// Format a timestamp as RFC 3339 in UTC (for Atom feeds).
+pub fn fmt_rfc3339(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", sod / 3600, (sod / 60) % 60, sod % 60)
+}
+
+/// Escape text for XML, dropping characters XML 1.0 does not allow.
+pub fn xml_escape_into(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if (c as u32) < 0x20 || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
 }
 
 /// Howard Hinnant's days-to-civil algorithm.

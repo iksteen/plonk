@@ -16,6 +16,9 @@ impl AppError {
     pub fn bad_request(msg: impl Into<String>) -> Self {
         AppError { status: StatusCode::BAD_REQUEST, message: msg.into() }
     }
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        AppError { status: StatusCode::SERVICE_UNAVAILABLE, message: msg.into() }
+    }
     pub fn internal(msg: impl Into<String>) -> Self {
         AppError { status: StatusCode::INTERNAL_SERVER_ERROR, message: msg.into() }
     }

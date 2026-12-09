@@ -9,7 +9,7 @@ ammonia = "4.2.6"
 arc-swap = "1.9.5"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-core = { version = "0.3", default-features = false }
-gix = { version = "0.91", default-features = false, features = ["max-performance", "sha1", "blob-diff", "revision", "worktree-archive"] }
+gix = { version = "0.91", default-features = false, features = ["max-performance", "sha1", "blob-diff", "blame", "revision", "worktree-archive"] }
 gix-archive = { version = "0.40", default-features = false, features = ["tar_gz"] }
 libc = "0.2"
 maud = "0.27"

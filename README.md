@@ -4,6 +4,11 @@ A fast, read-only git web frontend in the spirit of cgit. Built on
 [actix-web](https://actix.rs) and [gitoxide](https://github.com/GitoxideLabs/gitoxide).
 
 - Repository index, summary, refs, log (optionally limited to a path), tree, blob, raw, commit, patch, `.tar.gz` snapshots
+- Branch switcher, and log search by message, author, committer or commit range (`A..B`)
+- Blame (follows renames; matches `git blame --diff-algorithm=histogram`)
+- Diffs between any two commits, unified or side-by-side, with adjustable context, an
+  ignore-whitespace option and a raw `git diff`-style view
+- Atom feeds per branch, optionally limited to a path
 - Syntax highlighting (syntect with bat's syntax set), light and dark themes via `prefers-color-scheme`
 - Markdown rendering (GFM tables, task lists, footnotes, highlighted code blocks), including the
   `README.md` / `README.txt` / `README` of each directory; relative links and images resolve into the repository
@@ -88,15 +93,21 @@ cloning (the image carries a minimal git for this).
 /{repo}/                            summary
 /{repo}/refs/                       branches and tags
 /{repo}/log/{path}?h=&id=&ofs=      history, optionally limited to a path
+           ...&qt=grep&q=           search: qt is grep (message), author, committer or range (q=A..B)
 /{repo}/tree/{path}?h=&id=          directory listing or file view (?plain=1 shows markdown source)
 /{repo}/raw/{path}?h=&id=           raw file
+/{repo}/blame/{path}?h=&id=         blame
 /{repo}/commit/?id=                 commit with diff
+/{repo}/diff/{path}?id=&id2=        diff from id2 (default: id's parent) to id, limited to path
+/{repo}/rawdiff/{path}?id=&id2=     the same as plain text
+/{repo}/atom/{path}?h=              Atom feed of the latest 50 commits
 /{repo}/patch/?id=                  commit as a patch
 /{repo}/snapshot/{name}.tar.gz?id=  archive
 /{repo}.git                         clone URL (with --clone); /{repo}.git/... also works for any page
 ```
 
 `h` selects a branch or any revision, and `id` a specific commit. Without either, `HEAD` is used.
+Commit and diff pages also take `context=N`, `ignorews=1` and `ss=1` (side-by-side).
 
 ## Why it's fast
 
@@ -107,6 +118,10 @@ cloning (the image carries a minimal git for this).
   for path-limited history.
 - Pages that depend only on a commit get an ETag, and unchanged pages answer `304` before any rendering.
 - Templates are compiled ([maud](https://maud.lambda.xyz)), the allocator is mimalloc, release builds use fat LTO.
+
+Blame is the exception to "everything is fast": it walks the file's history, which on large
+repositories takes about 1.5–2× as long as `git blame` the first time. It runs off the request
+workers, a limited number at once, and the result is cached.
 
 History walks have no commit-graph acceleration unless the repository has one. Run
 `git commit-graph write --reachable` in large repositories to speed up log pages.

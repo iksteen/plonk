@@ -138,14 +138,36 @@ impl RefInfo {
 }
 
 /// List branches and tags, newest first.
-/// Cheap fingerprint of all branches and tags (names and direct targets, unpeeled).
-/// Changes whenever a ref is created, deleted or moved; tag objects are immutable,
-/// so their id stands in for everything they peel to.
-pub fn refs_fingerprint(repo: &gix::Repository) -> Result<u64> {
+/// What every repository page needs from the refs: the branch names (for the
+/// switcher) and a fingerprint of all branches and tags (for ETags).
+pub struct RefsSnapshot {
+    pub branches: Vec<String>,
+    /// The branch HEAD points to, if any.
+    pub head: Option<String>,
+    /// Changes whenever a branch or tag is created, deleted or moved. Tag objects are
+    /// immutable, so their id stands in for everything they peel to.
+    pub fingerprint: u64,
+}
+
+/// Snapshots by repository uid, with the time they were taken.
+static REFS: LazyLock<quick_cache::sync::Cache<u64, (std::time::Instant, Arc<RefsSnapshot>)>> =
+    LazyLock::new(|| quick_cache::sync::Cache::new(4096));
+
+/// How long a snapshot is reused: ref changes show up in pages and ETags within this.
+const REFS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The refs snapshot of the repository with the given uid, rescanned at most once per [`REFS_TTL`].
+pub fn refs_snapshot(repo: &gix::Repository, uid: u64) -> Result<Arc<RefsSnapshot>> {
+    if let Some((at, snap)) = REFS.get(&uid)
+        && at.elapsed() < REFS_TTL
+    {
+        return Ok(snap);
+    }
     use std::hash::Hasher;
     let mut h = std::hash::DefaultHasher::new();
+    let mut branches = Vec::new();
     let platform = repo.references()?;
-    for iter in [platform.local_branches()?, platform.tags()?] {
+    for (iter, is_branch) in [(platform.local_branches()?, true), (platform.tags()?, false)] {
         for r in iter.flatten() {
             h.write(r.name().as_bstr());
             h.write_u8(0);
@@ -153,9 +175,19 @@ pub fn refs_fingerprint(repo: &gix::Repository) -> Result<u64> {
                 h.write(id.as_bytes());
             }
             h.write_u8(0xff);
+            if is_branch {
+                branches.push(r.name().shorten().to_str_lossy().into_owned());
+            }
         }
     }
-    Ok(h.finish())
+    branches.sort();
+    let head = head_branch(repo);
+    if let Some(b) = &head {
+        h.write(b.as_bytes());
+    }
+    let snap = Arc::new(RefsSnapshot { branches, head, fingerprint: h.finish() });
+    REFS.insert(uid, (std::time::Instant::now(), snap.clone()));
+    Ok(snap)
 }
 
 pub fn refs(repo: &gix::Repository) -> Result<(Vec<RefInfo>, Vec<RefInfo>)> {
@@ -314,12 +346,35 @@ pub fn blob(repo: &gix::Repository, id: ObjectId) -> Result<Vec<u8>> {
     Ok(obj.detach().data)
 }
 
-/// Walk history from `start`, newest first, optionally only commits touching `path`.
+/// Which commits a log shows. Needles are lowercase; matching ignores case.
+pub enum LogFilter {
+    All,
+    Message(String),
+    Author(String),
+    Committer(String),
+}
+
+impl LogFilter {
+    fn matches(&self, c: &CommitMeta) -> bool {
+        let has = |hay: &str, needle: &str| hay.to_lowercase().contains(needle);
+        match self {
+            LogFilter::All => true,
+            LogFilter::Message(n) => has(&c.message, n),
+            LogFilter::Author(n) => has(&c.author.name, n) || has(&c.author.email, n),
+            LogFilter::Committer(n) => has(&c.committer.name, n) || has(&c.committer.email, n),
+        }
+    }
+}
+
+/// Walk history from `start`, newest first, leaving out `hidden` and their ancestors, and
+/// optionally only commits touching `path` and matching `filter`.
 /// Returns up to `limit` commits after skipping `skip` matching ones, plus whether more exist.
 pub fn log(
     repo: &gix::Repository,
     start: ObjectId,
+    hidden: &[ObjectId],
     path: &[u8],
+    filter: &LogFilter,
     skip: usize,
     limit: usize,
 ) -> Result<(Vec<Arc<CommitMeta>>, bool)> {
@@ -329,18 +384,29 @@ pub fn log(
     let walk = repo
         .rev_walk([start])
         .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst))
+        .with_hidden(hidden.iter().copied())
         .all()?;
     let mut out = Vec::with_capacity(limit);
     let mut skipped = 0;
-    let mut filter = (!path.is_empty()).then(|| PathFilter::new(path));
+    let mut path_filter = (!path.is_empty()).then(|| PathFilter::new(path));
     for info in walk {
         let info = info?;
-        if let Some(f) = filter.as_mut() {
+        if let Some(f) = path_filter.as_mut() {
             let parents: smallvec::SmallVec<[ObjectId; 2]> = info.parent_ids().map(|p| p.detach()).collect();
             if !f.touches(repo, info.id, &parents)? {
                 continue;
             }
         }
+        let meta = match filter {
+            LogFilter::All => None,
+            _ => {
+                let c = commit(repo, info.id)?;
+                if !filter.matches(&c) {
+                    continue;
+                }
+                Some(c)
+            }
+        };
         if skipped < skip {
             skipped += 1;
             continue;
@@ -348,7 +414,10 @@ pub fn log(
         if out.len() == limit {
             return Ok((out, true));
         }
-        out.push(commit(repo, info.id)?);
+        out.push(match meta {
+            Some(c) => c,
+            None => commit(repo, info.id)?,
+        });
     }
     Ok((out, false))
 }
@@ -608,11 +677,35 @@ pub struct TextDiff {
 }
 
 impl TextDiff {
+    #[cfg(test)]
     pub fn compute(old: Vec<u8>, new: Vec<u8>) -> TextDiff {
+        Self::compute_with(old, new, false)
+    }
+
+    /// With `ignore_ws`, lines that differ only in whitespace compare equal (like `git diff -w`);
+    /// output still shows the original lines.
+    pub fn compute_with(old: Vec<u8>, new: Vec<u8>, ignore_ws: bool) -> TextDiff {
         use gix::diff::blob::{Algorithm, Diff, InternedInput, sources::byte_lines};
-        let input = InternedInput::new(byte_lines(&old), byte_lines(&new));
-        let mut diff = Diff::compute(Algorithm::Histogram, &input);
-        diff.postprocess_lines(&input);
+        let diff = if ignore_ws {
+            let squash = |d: &[u8]| -> Vec<Vec<u8>> {
+                split_lines(d)
+                    .into_iter()
+                    .map(|l| l.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect())
+                    .collect()
+            };
+            let (a, b) = (squash(&old), squash(&new));
+            let mut input: InternedInput<&[u8]> = InternedInput::default();
+            input.update_before(a.iter().map(Vec::as_slice));
+            input.update_after(b.iter().map(Vec::as_slice));
+            let mut diff = Diff::compute(Algorithm::Histogram, &input);
+            diff.postprocess_lines(&input);
+            diff
+        } else {
+            let input = InternedInput::new(byte_lines(&old), byte_lines(&new));
+            let mut diff = Diff::compute(Algorithm::Histogram, &input);
+            diff.postprocess_lines(&input);
+            diff
+        };
         let hunks: Vec<_> = diff.hunks().collect();
         TextDiff {
             adds: diff.count_additions(),
@@ -624,9 +717,9 @@ impl TextDiff {
     }
 
     /// Emit unified diff lines with `context` lines around changes.
-    pub fn unified(&self, context: u32, mut emit: impl FnMut(DiffLine<'_>)) {
-        let old_lines: Vec<&[u8]> = split_lines(&self.old);
-        let new_lines: Vec<&[u8]> = split_lines(&self.new);
+    pub fn unified<'s>(&'s self, context: u32, mut emit: impl FnMut(DiffLine<'s>)) {
+        let old_lines: Vec<&'s [u8]> = split_lines(&self.old);
+        let new_lines: Vec<&'s [u8]> = split_lines(&self.new);
         let mut i = 0;
         while i < self.hunks.len() {
             // Group hunks whose context overlaps.
@@ -669,6 +762,42 @@ impl TextDiff {
             i = j + 1;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Blame
+
+/// Blame `path` as of commit `start`: entries in file order, plus the file's content.
+pub fn blame(repo: &gix::Repository, start: ObjectId, path: &[u8]) -> Result<(Vec<gix::blame::BlameEntry>, Vec<u8>)> {
+    // `Repository::blame_file` builds an index from HEAD's tree first (to read
+    // .gitattributes), which is slow in large bare repositories. Blob diffs here
+    // need no attributes, so use an empty index instead.
+    let index = gix::index::State::new(repo.object_hash());
+    let attrs = repo.attributes_only(&index, gix::worktree::stack::state::attributes::Source::IdMapping)?;
+    let mut resources = gix::diff::resource_cache(
+        repo,
+        gix::diff::blob::pipeline::Mode::ToGit,
+        (*attrs).clone(),
+        Default::default(),
+    )?;
+    let outcome = gix::blame::file(
+        &repo.objects,
+        gix::blame::Start::Commit(start),
+        repo.commit_graph_if_enabled()?,
+        &mut resources,
+        path.as_bstr(),
+        gix::blame::Options {
+            diff_algorithm: gix::diff::blob::Algorithm::Histogram,
+            ranges: Default::default(),
+            since: None,
+            // Follow renames, like `git blame`.
+            rewrites: Some(Default::default()),
+            debug_track_path: false,
+        },
+    )?;
+    let mut entries = outcome.entries;
+    entries.sort_by_key(|e| e.start_in_blamed_file);
+    Ok((entries, outcome.blob))
 }
 
 /// Format a hunk header the way git does (`,1` lengths are omitted).

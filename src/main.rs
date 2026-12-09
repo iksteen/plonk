@@ -185,7 +185,7 @@ async fn dispatch(req: HttpRequest, payload: web::Payload) -> HttpResponse {
         "/robots.txt" => {
             return HttpResponse::Ok()
                 .content_type("text/plain")
-                .body("User-agent: *\nDisallow: /*/snapshot/\nDisallow: /*/patch/\nDisallow: /*/raw/\nDisallow: /*/info/\n");
+                .body("User-agent: *\nDisallow: /*/snapshot/\nDisallow: /*/patch/\nDisallow: /*/raw/\nDisallow: /*/info/\nDisallow: /*/blame/\nDisallow: /*/diff/\nDisallow: /*/rawdiff/\n");
         }
         "/" => return respond(Ok(pages::index(start)), start),
         _ => {}
@@ -252,8 +252,8 @@ async fn dispatch(req: HttpRequest, payload: web::Payload) -> HttpResponse {
     }
 
     let uri = req.uri().to_string();
-    // Without configured clone URLs, the summary shows this server's own.
-    let origin = (clone::enabled() && matches!(action, "" | "summary")).then(|| {
+    // Atom feeds need absolute URLs; without configured clone URLs, the summary shows this server's own.
+    let origin = (action == "atom" || (clone::enabled() && matches!(action, "" | "summary"))).then(|| {
         let ci = req.connection_info();
         format!("{}://{}", ci.scheme(), ci.host())
     });
@@ -262,6 +262,21 @@ async fn dispatch(req: HttpRequest, payload: web::Payload) -> HttpResponse {
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    if action == "blame" {
+        // Blame can take a while on long histories: keep it off the request workers.
+        // Blocking-pool threads keep their own warm handles too.
+        let res = web::block(move || {
+            repos::with_repo(&entry, |repo| {
+                let cx = Ctx { entry: &entry, repo, q: &q, path: rest, if_none_match, start, uri: &uri, origin };
+                pages::blame(&cx)
+            })
+        })
+        .await;
+        return match res {
+            Ok(r) => respond(r, start),
+            Err(e) => respond_err(AppError::internal(e.to_string()), start),
+        };
+    }
     let result = repos::with_repo(&entry, |repo| {
         let cx = Ctx { entry: &entry, repo, q: &q, path: rest, if_none_match, start, uri: &uri, origin };
         match action {
@@ -271,6 +286,9 @@ async fn dispatch(req: HttpRequest, payload: web::Payload) -> HttpResponse {
             "tree" => pages::tree(&cx),
             "raw" => pages::raw_blob(&cx),
             "commit" => pages::commit(&cx),
+            "diff" => pages::diff(&cx),
+            "rawdiff" => pages::rawdiff(&cx),
+            "atom" => pages::atom(&cx),
             "patch" => pages::patch(&cx),
             _ => Err(AppError::not_found("unknown page")),
         }

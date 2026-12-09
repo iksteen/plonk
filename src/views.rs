@@ -25,6 +25,7 @@ pub enum Tab {
     Log,
     Tree,
     Commit,
+    Diff,
 }
 
 /// Header information for pages inside a repository.
@@ -37,6 +38,16 @@ pub struct RepoHeader<'a> {
     pub path: &'a str,
     pub rev_label: Option<&'a str>,
     pub active: Tab,
+    /// Local branches for the switcher, and the one currently shown.
+    pub branches: &'a [String],
+    pub branch: Option<&'a str>,
+    /// Where the branch switcher submits to (the current page, or the log).
+    pub switch_action: &'a str,
+    /// `h=` to keep when searching, and the current search (`qt`, `q`).
+    pub h: Option<&'a str>,
+    pub search: (&'a str, &'a str),
+    /// Atom feed for this page, if any.
+    pub atom: Option<&'a str>,
 }
 
 pub fn page(title: &str, header: Option<RepoHeader<'_>>, body: Markup, start: Instant) -> String {
@@ -51,6 +62,9 @@ pub fn page(title: &str, header: Option<RepoHeader<'_>>, body: Markup, start: In
                 title { (title) }
                 link rel="stylesheet" href=(css);
                 link rel="icon" href="/favicon.svg" type="image/svg+xml";
+                @if let Some(a) = header.as_ref().and_then(|h| h.atom) {
+                    link rel="alternate" type="application/atom+xml" title="Atom feed" href=(a);
+                }
             }
             body {
                 header.top {
@@ -73,6 +87,34 @@ pub fn page(title: &str, header: Option<RepoHeader<'_>>, body: Markup, start: In
                         (tab(h, Tab::Log, "log", &format!("{}/log/{}{}", h.base, h.path, h.qs)))
                         (tab(h, Tab::Tree, "tree", &format!("{}/tree/{}{}", h.base, h.path, h.qs)))
                         (tab(h, Tab::Commit, "commit", &format!("{}/commit/{}", h.base, h.qs)))
+                        (tab(h, Tab::Diff, "diff", &format!("{}/diff/{}", h.base, h.qs)))
+                        div.tools {
+                            @if !h.branches.is_empty() {
+                                form.switch method="get" action=(h.switch_action) {
+                                    select name="h" aria-label="branch" {
+                                        @if let Some(b) = h.branch {
+                                            @if !h.branches.iter().any(|x| x == b) {
+                                                option value=(b) selected { (b) }
+                                            }
+                                        }
+                                        @for b in h.branches {
+                                            option value=(b) selected[h.branch == Some(b.as_str())] { (b) }
+                                        }
+                                    }
+                                    button type="submit" { "switch" }
+                                }
+                            }
+                            form.search method="get" action={ (h.base) "/log/" (h.path) } {
+                                @if let Some(v) = h.h { input type="hidden" name="h" value=(v); }
+                                select name="qt" aria-label="search in" {
+                                    @for (v, l) in [("grep", "message"), ("author", "author"), ("committer", "committer"), ("range", "range")] {
+                                        option value=(v) selected[h.search.0 == v] { (l) }
+                                    }
+                                }
+                                input type="search" name="q" value=(h.search.1) placeholder="search log" aria-label="search";
+                                button type="submit" { "search" }
+                            }
+                        }
                     }
                 }
                 main { (body) }
