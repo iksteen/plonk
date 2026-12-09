@@ -138,6 +138,26 @@ impl RefInfo {
 }
 
 /// List branches and tags, newest first.
+/// Cheap fingerprint of all branches and tags (names and direct targets, unpeeled).
+/// Changes whenever a ref is created, deleted or moved; tag objects are immutable,
+/// so their id stands in for everything they peel to.
+pub fn refs_fingerprint(repo: &gix::Repository) -> Result<u64> {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    let platform = repo.references()?;
+    for iter in [platform.local_branches()?, platform.tags()?] {
+        for r in iter.flatten() {
+            h.write(r.name().as_bstr());
+            h.write_u8(0);
+            if let Some(id) = r.try_id() {
+                h.write(id.as_bytes());
+            }
+            h.write_u8(0xff);
+        }
+    }
+    Ok(h.finish())
+}
+
 pub fn refs(repo: &gix::Repository) -> Result<(Vec<RefInfo>, Vec<RefInfo>)> {
     let mut branches = Vec::new();
     let mut tags = Vec::new();

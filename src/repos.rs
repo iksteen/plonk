@@ -16,6 +16,8 @@ pub struct RepoEntry {
     pub owner: String,
     /// Unique id, changes when the repo is re-opened during a rescan.
     pub uid: u64,
+    /// Modification time and size of `config` when the repo was opened.
+    config_stamp: Option<(std::time::SystemTime, u64)>,
     shared: gix::ThreadSafeRepository,
 }
 
@@ -83,13 +85,17 @@ pub fn scan(opts: &ScanOptions, prev: &Registry) -> Registry {
             continue;
         }
         let description = read_description(&git_dir);
+        let config_stamp = config_stamp(&git_dir);
         let entry = match prev.get(&name) {
-            Some(e) if e.path == git_dir => Arc::new(RepoEntry {
+            // Same repository with unchanged config: keep the open handle (and its caches).
+            // A changed config (e.g. gitweb.owner) re-opens it, picking up every setting.
+            Some(e) if e.path == git_dir && e.config_stamp == config_stamp => Arc::new(RepoEntry {
                 name: name.clone(),
                 path: git_dir,
                 description,
                 owner: e.owner.clone(),
                 uid: e.uid,
+                config_stamp,
                 shared: e.shared.clone(),
             }),
             _ => match open(&git_dir) {
@@ -106,6 +112,7 @@ pub fn scan(opts: &ScanOptions, prev: &Registry) -> Registry {
                         description,
                         owner,
                         uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+                        config_stamp,
                         shared,
                     })
                 }
@@ -130,6 +137,11 @@ fn open(git_dir: &Path) -> gix::Result<gix::ThreadSafeRepository> {
         .open_path_as_is(true)
         .config_overrides([format!("core.deltaBaseCacheLimit={}", PACK_CACHE_BYTES.load(Ordering::Relaxed))]);
     gix::ThreadSafeRepository::open_opts(git_dir, opts)
+}
+
+fn config_stamp(git_dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let md = std::fs::metadata(git_dir.join("config")).ok()?;
+    Some((md.modified().ok()?, md.len()))
 }
 
 fn strip_git(name: &str) -> &str {

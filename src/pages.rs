@@ -124,9 +124,9 @@ impl Ctx<'_> {
         )
     }
 
-    /// ETag for content fully determined by the URL and a commit id.
-    fn etag(&self, id: &ObjectId) -> String {
-        format!("\"{:016x}\"", util::hash64(&(settings().nonce, self.uri, id)))
+    /// ETag for content fully determined by the URL and `v` (usually a commit id).
+    fn etag(&self, v: &impl std::hash::Hash) -> String {
+        format!("\"{:016x}\"", util::hash64(&(settings().nonce, self.uri, v)))
     }
 
     fn fresh(&self, etag: &str) -> bool {
@@ -330,7 +330,8 @@ fn log_table(cx: &Ctx, base: &str, commits: &[Arc<CommitMeta>], deco: &HashMap<O
 pub fn log(cx: &Ctx) -> Result<Resp> {
     let base = cx.base();
     let start = cx.commit_id()?;
-    let etag = cx.etag(&start);
+    // Ref decorations are part of the page, so the refs fingerprint goes into the ETag.
+    let etag = cx.etag(&(start, git::refs_fingerprint(cx.repo)?));
     if cx.fresh(&etag) {
         return Ok(Resp::NotModified(etag));
     }
